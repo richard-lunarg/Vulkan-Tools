@@ -71,6 +71,11 @@ Misc Useful Information:
 
 - By default `UPDATE_DEPS` is `OFF`. The intent is to be friendly by default to system/language package managers.
 - You can run `update_deps.py` manually but it isn't recommended for most users.
+- For multi-config generators (Visual Studio, Xcode, Ninja Multi-Config), dependencies are always
+  prebuilt for both `Debug` and `Release` (regardless of `CMAKE_CONFIGURATION_TYPES`), so switching
+  between those configs in the IDE works without having to reconfigure. `RelWithDebInfo` and
+  `MinSizeRel` builds transparently use the `Release` dependency binaries (matching what `vcpkg` does
+  for the same reason), so those configs work out of the box too, without a separate prebuild step.
 
 ### How to test new dependency versions
 
@@ -184,8 +189,10 @@ This path must be the SDK library directory; its adjacent `../share/vulkan/icd.d
 directory must contain `libkosmickrisp_icd.json`. A nonempty `VULKAN_SDK` takes
 precedence over `KOSMICKRISP_PATH`. KosmicKrisp is copied, never downloaded or built.
 
-Intel builds continue to use `MOLTENVK_REPO_ROOT` pointing to a prepared MoltenVK
-repository. `UPDATE_DEPS=ON` still prepares MoltenVK through the dependency helper.
+Intel builds use `MOLTENVK_REPO_ROOT` pointing to the directory where the published
+MoltenVK archive was extracted. `UPDATE_DEPS=ON` downloads and extracts the pinned
+MoltenVK binary release and sets this path through the dependency helper. Existing
+locally built MoltenVK repositories remain supported.
 Set `APPLE_USE_SYSTEM_ICD=ON` to omit bundled drivers and use loader discovery.
 
 ### Xcode Generator

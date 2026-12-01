@@ -64,9 +64,19 @@ jobs:
               uses: hendrikmuhs/ccache-action@v1.2
               with:
                 key: ${{ runner.os }}-${{ matrix.config }}-${{ matrix.cc }}
-            # This is to combat a bug when using 6.6 linux kernels with thread/address sanitizer
-            # https://github.com/google/sanitizers/issues/1716
-            - run: sudo sysctl vm.mmap_rnd_bits=28
+
+            # Only install dirs are cached for update_deps.py (skipped via UPDATE_DEPS_SKIP_EXISTING_INSTALL), plus Loader/Profiles
+            # which scripts/tests.py builds itself so they have no install dir to skip on.
+            - name: Cache external dependencies
+              id: cache-deps
+              uses: actions/cache/restore@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                key: linux-dependencies-${{ matrix.config }}-${{ matrix.os }}-${{ matrix.cc }}-${{ hashfiles('scripts/known_good.json') }}
+
             - name: Configure
               run: |
                 cmake -S. -B build -G "Ninja" \
@@ -75,7 +85,8 @@ jobs:
                 -D BUILD_WERROR=ON \
                 -D INSTALL_ICD=ON \
                 -D BUILD_TESTS=ON \
-                -D ENABLE_ADDRESS_SANITIZER=ON
+                -D ENABLE_ADDRESS_SANITIZER=ON \
+                -D UPDATE_DEPS_SKIP_EXISTING_INSTALL=ON
               env:
                 CC: ${{matrix.cc}}
                 CXX: ${{matrix.cxx}}
@@ -92,6 +103,18 @@ jobs:
               working-directory: ./build
               run: ctest --output-on-failure
 
+            # Only main saves caches. PR caches can't be restored by other PRs, and they fill the 10 GB repo quota
+            # which evicts the caches saved from main.
+            - name: Save external dependencies
+              if: github.ref == 'refs/heads/main' && steps.cache-deps.outputs.cache-hit != 'true'
+              uses: actions/cache/save@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                key: linux-dependencies-${{ matrix.config }}-${{ matrix.os }}-${{ matrix.cc }}-${{ hashfiles('scripts/known_good.json') }}
+
     codegen:
       runs-on: ubuntu-latest
       steps:
@@ -107,8 +130,11 @@ jobs:
         strategy:
             matrix:
                 arch: [ Win32, x64 ]
-                config: [ Debug, Release ]
                 os: [ windows-latest ]
+        env:
+          # Exercises the multi-config generator path (Visual Studio, Xcode, Ninja Multi-Config),
+          # where switching Debug/Release/RelWithDebInfo must work from a single configure.
+          CMAKE_GENERATOR: Ninja Multi-Config
 
         steps:
             - uses: actions/checkout@v7
@@ -117,18 +143,56 @@ jobs:
               with:
                 arch: ${{ matrix.arch }}
 
-            - name: Configure
-              run: cmake -S. -B build -G "Ninja" -DCMAKE_BUILD_TYPE=${{matrix.config}} -D UPDATE_DEPS=ON -D INSTALL_ICD=ON -D BUILD_TESTS=ON -D BUILD_WERROR=ON
+            # Only install dirs are cached for update_deps.py (skipped via UPDATE_DEPS_SKIP_EXISTING_INSTALL), plus Loader/Profiles
+            # which scripts/tests.py builds itself so they have no install dir to skip on.
+            - name: Cache external dependencies
+              id: cache-deps
+              uses: actions/cache/restore@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                key: windows-dependencies-multi-config-${{ matrix.arch }}-${{ matrix.os }}-${{ hashfiles('scripts/known_good.json') }}
 
-            - name: Build
-              run: cmake --build ./build
+            - name: Configure (once, for every --config used below)
+              run: |
+                cmake -S. -B build `
+                -G "Ninja" `
+                -D UPDATE_DEPS=ON `
+                -D INSTALL_ICD=ON `
+                -D BUILD_TESTS=ON `
+                -D BUILD_WERROR=ON `
+                -D UPDATE_DEPS_SKIP_EXISTING_INSTALL=ON `
+                -D UPDATE_DEPS_DIR=${{ github.workspace }}/external
 
-            - name: Install
-              run: cmake --install build/ --prefix build/install
+            - name: Build and install Debug, Release and RelWithDebInfo without reconfiguring
+              run: |
+                foreach ($config in "Debug", "Release", "RelWithDebInfo") {
+                  # BUILD_WERROR's link_options(/WX) turns any link warning (e.g. LNK4098, mismatched
+                  # Debug/Release runtimes) into a build failure, so a non-zero exit here already covers it.
+                  cmake --build build --config $config
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "cmake --build failed for config $config"
+                  }
+                  cmake --install build --config $config --prefix ${{ github.workspace }}/install/$config
+                }
 
             - name: Test
               working-directory: ./build
               run: ctest --output-on-failure
+
+            # Only main saves caches. PR caches can't be restored by other PRs, and they fill the 10 GB repo quota
+            # which evicts the caches saved from main.
+            - name: Save external dependencies
+              if: github.ref == 'refs/heads/main' && steps.cache-deps.outputs.cache-hit != 'true'
+              uses: actions/cache/save@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                key: windows-dependencies-multi-config-${{ matrix.arch }}-${{ matrix.os }}-${{ hashfiles('scripts/known_good.json') }}
 
     mac:
         # mac is 10x expensive to run on GitHub machines, so only run if we know something else fast/simple passed as well
@@ -148,13 +212,49 @@ jobs:
             - name: Add ccache to PATH
               run: echo "/usr/lib/ccache:/usr/local/opt/ccache/libexec" >> $GITHUB_PATH
 
-            - run: cmake -S. -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -D UPDATE_DEPS=ON -D INSTALL_ICD=ON -D BUILD_TESTS=ON -D ENABLE_ADDRESS_SANITIZER=ON -D BUILD_WERROR=OFF # Disable warnings as unavoidable deprecation notice causes CI to fail
+            # Only install dirs are cached for update_deps.py (skipped via UPDATE_DEPS_SKIP_EXISTING_INSTALL), plus Loader/Profiles
+            # which scripts/tests.py builds itself so they have no install dir to skip on.
+            - name: Cache external dependencies
+              id: cache-deps
+              uses: actions/cache/restore@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                  ${{ github.workspace }}/external/MoltenVK/build/install
+                key: macos-dependencies-${{ hashfiles('scripts/known_good.json') }}
+
+            - name: Configure
+              run: |
+                cmake -S. -B build \
+                -G Ninja \
+                -D CMAKE_BUILD_TYPE=Release \
+                -D UPDATE_DEPS=ON \
+                -D INSTALL_ICD=ON \
+                -D BUILD_TESTS=ON \
+                -D ENABLE_ADDRESS_SANITIZER=ON \
+                -D UPDATE_DEPS_SKIP_EXISTING_INSTALL=ON \
+                -D BUILD_WERROR=OFF # Disable warnings as unavoidable deprecation notice causes CI to fail
 
             - run: cmake --build build
 
             - run: ctest --output-on-failure --test-dir build/
 
             - run: cmake --install build --prefix /tmp
+
+            # Only main saves caches. PR caches can't be restored by other PRs, and they fill the 10 GB repo quota
+            # which evicts the caches saved from main.
+            - name: Save external dependencies
+              if: github.ref == 'refs/heads/main' && steps.cache-deps.outputs.cache-hit != 'true'
+              uses: actions/cache/save@v6
+              with:
+                path: |
+                  ${{ github.workspace }}/external/Vulkan-Headers/build/install
+                  ${{ github.workspace }}/external/googletest/build/install
+                  ${{ github.workspace }}/external/Vulkan-Loader/build/install
+                  ${{ github.workspace }}/external/MoltenVK/build/install
+                key: macos-dependencies-${{ hashfiles('scripts/known_good.json') }}
 
     android:
       needs: tools_codegen
@@ -226,9 +326,38 @@ jobs:
             python-version: '3.10'
         - run: pip install pyparsing
         - run: sudo apt-get -qq update && sudo apt install --yes libwayland-dev xorg-dev wayland-protocols
-        - run: cmake -S . -B build/ -D UPDATE_DEPS=ON -D UPDATE_DEPS_DIR=external -D TOOLS_CODEGEN=ON
+
+        # Only install dirs are cached for update_deps.py (skipped via UPDATE_DEPS_SKIP_EXISTING_INSTALL), plus Loader/Profiles
+        # which scripts/tests.py builds itself so they have no install dir to skip on.
+        - name: Cache external dependencies
+          id: cache-deps
+          uses: actions/cache/restore@v6
+          with:
+            path: |
+              ${{ github.workspace }}/external/Vulkan-Headers/build/install
+              ${{ github.workspace }}/external/googletest/build/install
+              ${{ github.workspace }}/external/Vulkan-Loader/build/install
+            key: tools-codegen-dependencies-${{ matrix.config }}-${{ matrix.cc }}-${{ hashfiles('scripts/known_good.json') }}
+
+        - run: |
+            cmake -S . -B build \
+            -D UPDATE_DEPS=ON \
+            -D TOOLS_CODEGEN=ON \
+            -D UPDATE_DEPS_SKIP_EXISTING_INSTALL=ON
         - run: cmake --build build --target tools_codegen
         - run: git diff --exit-code
+
+        # Only main saves caches. PR caches can't be restored by other PRs, and they fill the 10 GB repo quota
+        # which evicts the caches saved from main.
+        - name: Save external dependencies
+          if: github.ref == 'refs/heads/main' && steps.cache-deps.outputs.cache-hit != 'true'
+          uses: actions/cache/save@v6
+          with:
+            path: |
+              ${{ github.workspace }}/external/Vulkan-Headers/build/install
+              ${{ github.workspace }}/external/googletest/build/install
+              ${{ github.workspace }}/external/Vulkan-Loader/build/install
+            key: tools-codegen-dependencies-${{ matrix.config }}-${{ matrix.cc }}-${{ hashfiles('scripts/known_good.json') }}
 
     chromium:
       needs: tools_codegen

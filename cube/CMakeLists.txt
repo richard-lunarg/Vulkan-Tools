@@ -54,13 +54,21 @@ if(APPLE)
         endif()
 
         if("x86_64" IN_LIST cube_macos_architectures)
-            set(MOLTENVK_REPO_ROOT "MOLTENVK-NOTFOUND" CACHE PATH "Absolute path to a MoltenVK repo directory")
+            set(MOLTENVK_REPO_ROOT "MOLTENVK-NOTFOUND" CACHE PATH "MoltenVK binary install or prepared repository directory")
             if(NOT MOLTENVK_REPO_ROOT)
-                message(FATAL_ERROR "Must define location of MoltenVK repo -- see BUILD.md")
+                message(FATAL_ERROR "Must define MOLTENVK_REPO_ROOT -- see BUILD.md")
             endif()
-            message(STATUS "Using MoltenVK repo location at ${MOLTENVK_REPO_ROOT}")
-            list(APPEND CUBE_ICD_LIBRARIES "${MOLTENVK_REPO_ROOT}/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib")
-            list(APPEND cube_icd_sources "${MOLTENVK_REPO_ROOT}/MoltenVK/icd/MoltenVK_icd.json")
+            message(STATUS "Using MoltenVK from ${MOLTENVK_REPO_ROOT}")
+            # update_deps extracts the published archive under its install directory.
+            set(cube_moltenvk_path "${MOLTENVK_REPO_ROOT}/MoltenVK/MoltenVK/dynamic/dylib/macOS")
+            if(EXISTS "${cube_moltenvk_path}/libMoltenVK.dylib")
+                list(APPEND CUBE_ICD_LIBRARIES "${cube_moltenvk_path}/libMoltenVK.dylib")
+                list(APPEND cube_icd_sources "${cube_moltenvk_path}/MoltenVK_icd.json")
+            else()
+                # Retain support for existing, locally built MoltenVK repositories.
+                list(APPEND CUBE_ICD_LIBRARIES "${MOLTENVK_REPO_ROOT}/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib")
+                list(APPEND cube_icd_sources "${MOLTENVK_REPO_ROOT}/MoltenVK/icd/MoltenVK_icd.json")
+            endif()
         endif()
 
         # Preserve each SDK/driver manifest's metadata and point it into the bundle.
